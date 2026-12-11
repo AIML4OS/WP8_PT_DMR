@@ -1,0 +1,584 @@
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r Libraries}
+# Data wrangling / plotting
+library(tidyverse)
+# Read/write Parquet and query large datasets lazily (Arrow)
+library(arrow)
+# Rolling-window functions (used for the 12-month update rate)
+library(slider)
+# dplyr backend for databases (used for the Oracle query)
+library(dbplyr)
+# Modelling framework: recipes, parsnip, tune, workflows, yardstick...
+library(tidymodels)
+# Threshold analysis (threshold_perf)
+library(probably)
+# Variable importance plots
+library(vip)
+# Parallel backends
+library(doParallel)
+library(foreach)
+library(future)
+library(doFuture)
+```
+
+```{r read files and updates on remunerations}
+# Read the raw data (one row per firm (NIF) x reference month x load date):
+#   total_rem = total remuneration declared in that load
+#   NPS       = number of workers declared in that load
+# Keep only the sectors in scope: divisions 05-82, excluding
+# financial/insurance (64, 65, 66) and 75 (veterinary).
+# Then compute the version-to-version changes within each NIF-month.
+dados_ml2 <- open_dataset("../Data/data_synth.parquet") |>
+#dados_ml2 <- open_dataset("../Data/data_synth.parquet") |>
+  collect() |>
+  
+  # 2-digit CAE division and sector filter
+  mutate(CAE3_2D = str_sub(CAE3, 1, 2)) |>
+  filter(!is.na(CAE3),
+         CAE3_2D >= "05", CAE3_2D <= "82",
+         !CAE3_2D %in% c("64", "65", "66", "75")) |>
+  
+  # Versions of each NIF-month, ordered by load date
+  arrange(NIF, ANO_MES_REFERENCIA, DATA_CARREGAMENTO) |>
+  group_by(NIF, ANO_MES_REFERENCIA) |>
+  mutate(
+    versao        = row_number(),
+    n_versoes     = n(),
+    total_prev    = lag(total_rem),
+    var_perc      = (total_rem - total_prev) / total_prev,
+    update_versao = if_else(!is.na(var_perc) & abs(var_perc) > 0, 1L, 0L),
+    update_all    = any(update_versao == 1, na.rm = TRUE),  # NIF-month ever revised
+    total_updates = sum(update_versao),
+    first_rem     = first(total_rem),
+    last_rem      = last(total_rem),
+    variacao      = round((max(total_rem, na.rm = TRUE) - min(total_rem, na.rm = TRUE)) /
+                            min(total_rem, na.rm = TRUE), 2)
+  ) |>
+  ungroup() |>
+  
+  # Final column order
+  select(NIF, ANO_MES_REFERENCIA, DATA_CARREGAMENTO, total_rem, NPS,
+         versao, n_versoes, total_prev, var_perc, update_versao, update_all,
+         total_updates, first_rem, last_rem, variacao,
+         N3_2024_COD, ZONA_FRANCA, STA, SIN, VVN, CAE3, CAE3_2D)
+
+# Save to avoid recomputing
+ # write_parquet(dados_ml2, "../Data/dados_ml2.parquet")
+
+```
+
+```{r NIFs with any correction}
+# Keep only the FIRST submission of each NIF-month, so features reflect
+# what is known when the first version arrives.
+dados_ml <- dados_ml2 |> filter(versao == 1)
+
+# Extract year, month and day-of-load as text components
+dados_ml <- dados_ml |> 
+  mutate(
+    ANO = str_sub(ANO_MES_REFERENCIA, 1, 4),
+    MES = str_sub(ANO_MES_REFERENCIA, 5, 6),
+    DIA_CARREGAMENTO = str_sub(DATA_CARREGAMENTO, 7, 8)
+    )
+
+# Drop columns that would leak the outcome or are intermediate calculations
+dados_ml <- dados_ml |> 
+  select(-c(versao, var_perc, total_rem, total_prev, update_versao))
+```
+
+```{r LAGS}
+# Feature engineering: build history-based (lagged) predictors per NIF.
+# Because a revision is only known ~4 months after the reference month,
+# the target is lagged by at least 4 months to avoid using unknown information.
+
+# Split YYYYMM into numeric year and month
+dados_ml <- dados_ml |> 
+  mutate(ano_ref = as.numeric(str_sub(ANO_MES_REFERENCIA, 1, 4)),
+         mes_ref = as.numeric(str_sub(ANO_MES_REFERENCIA, 5, 6)),
+         date_ref = make_date(ano_ref, mes_ref, 1))    # first day of the reference month
+
+dados_ml <- dados_ml |>
+  group_by(NIF) |>
+  # Insert rows for missing months so that lag() corresponds to real calendar months
+  complete(date_ref = seq(min(date_ref), max(date_ref), by = "month")) |>
+  ungroup() |>
+  arrange(NIF, date_ref) |>
+  group_by(NIF) |>
+  mutate(
+    upd     = as.logical(as.character(update_all)),  # target as logical
+    mes_num = month(date_ref),
+
+    # Seasonality: cyclical encoding of the month + calendar flags
+    MES_sin = sin(2 * pi * mes_num / 12),
+    MES_cos = cos(2 * pi * mes_num / 12),
+    is_fim_ano    = as.numeric(mes_num %in% c(11, 12)),
+    is_trimestre1 = as.numeric(mes_num %in% c(1, 2, 3)),
+
+    # Past outcomes: only values >= 4 months old are "known" at prediction time
+    upd_known    = lag(upd, 4),
+    update_lag4  = as.numeric(upd_known),
+    update_lag5  = as.numeric(lag(upd, 5)),
+    update_lag6  = as.numeric(lag(upd, 6)),
+    update_lag12 = as.numeric(lag(upd, 12)),
+
+    # Cumulative historical update rate (known outcomes only)
+    n_known     = cumsum(!is.na(upd_known)),
+    n_upd_known = cumsum(coalesce(upd_known, FALSE)),
+    hist_update_rate = if_else(n_known == 0, NA_real_, n_upd_known / n_known),
+    # Update rate over the last 12 months (rolling window)
+    taxa_12m = slide_dbl(as.numeric(upd_known), ~ mean(.x, na.rm = TRUE), .before = 11),
+    taxa_12m = if_else(is.nan(taxa_12m), NA_real_, taxa_12m),
+
+    # Months elapsed since the last known update
+    idx = row_number(),
+    ult_idx = cummax(if_else(coalesce(upd_known, FALSE), idx, 0L)),
+    months_since_update = if_else(ult_idx == 0L, NA_integer_, idx - ult_idx),
+
+    # Lagged remuneration and workers, plus growth-rate features
+    lag_first_rem_1  = lag(first_rem, 1),
+    lag_first_rem_3  = lag(first_rem, 3),
+    lag_first_rem_12 = lag(first_rem, 12),
+    lag_nps_1        = lag(NPS, 1),
+    rem_por_nps = first_rem / pmax(NPS, 1),                                # remuneration per worker
+    pct_rem = (first_rem - lag_first_rem_1) / pmax(lag_first_rem_1, 1),   # monthly growth in remuneration
+    pct_nps = (NPS - lag_nps_1) / pmax(lag_nps_1, 1),                     # monthly growth in workers
+    gap_rem_nps = pct_rem - pct_nps,                                      # remuneration growth not explained by headcount
+    rem_igual_mes_ant = as.numeric(first_rem == lag_first_rem_1)          # same remuneration as previous month
+  ) |>
+  ungroup() |>
+  # Drop helper columns
+  select(-upd, -upd_known, -n_known, -n_upd_known, -idx, -ult_idx, -mes_num) |>
+  # Remove the filler rows created by complete() (they have no target)
+  filter(!is.na(update_all)) |>
+  # Final target factor; TRUE is the first level = the "event" for yardstick
+  mutate(update_all = factor(as.logical(as.character(update_all)),
+                             levels = c(TRUE, FALSE)))
+
+# Save / reload the engineered dataset to avoid recomputing the steps above
+# write_parquet(dados_ml, "../Data/dados_ml_features.parquet")
+# dados_ml <- read_parquet("../Data/dados_ml_features.parquet")
+```
+
+```{r Split temporal}
+# Time-based split: train on months before 2025, test on 2025 onwards.
+# (date_ref was already created in the LAGS chunk)
+train_cutoff <- as.Date("2025-01-01")
+
+train_data <- dados_ml |>
+  filter(date_ref < train_cutoff) 
+
+test_data <- dados_ml |>
+  filter(date_ref >= train_cutoff) 
+
+# Check class balance in each set
+train_data |> count(update_all) |>
+  mutate(prop = n / sum(n))
+test_data |> count(update_all) |>
+  mutate(prop = n / sum(n))
+```
+
+```{r Split RandomNIF}
+# Alternative split: random split by NIF (all months of a NIF go to the same set),
+# which overwrites the temporal split above.
+set.seed(123)
+
+# One row per NIF with its CAE division
+nifs_por_cae <- dados_ml |>
+  distinct(NIF, CAE3_2D)
+
+N <- 3000   # number of NIFs for the training sample
+
+# Number of NIFs to draw per CAE, proportional to its share of the population
+tabela_amostra <- nifs_por_cae |>
+  count(CAE3_2D, name = "n_cae") |>
+  mutate(
+    prop = n_cae / sum(n_cae),
+    n_sample = round(prop * N)
+  )
+
+# Stratified random sample of NIFs
+amostra_nifs <- nifs_por_cae |>
+  inner_join(tabela_amostra, by = "CAE3_2D") |>
+  group_by(CAE3_2D) |>
+  group_modify(~ slice_sample(.x, n = unique(.x$n_sample))) |>
+  ungroup() |>
+  select(NIF, CAE3_2D)
+
+# Variables that leak the outcome or are not needed
+vars_excluir <- c("last_rem", "total_updates", "n_versoes", "variacao",
+                  "SIN", "CAE3", "DATA_CARREGAMENTO")
+
+# Sampled NIFs -> train, all other NIFs -> test
+# (sector filter was already applied when reading the data)
+train_data <- dados_ml |> filter(NIF %in% amostra_nifs$NIF) |> 
+  select(-any_of(vars_excluir))
+test_data <- dados_ml |> filter(!NIF %in% amostra_nifs$NIF) |> 
+  select(-any_of(vars_excluir))
+
+# Class balance in the training set
+train_data |> count(update_all) |>
+  mutate(prop = n / sum(n))
+```
+
+```{r Split balanced 2xupdate_all}
+# Rebalance the training set to reduce class imbalance:
+# keep ALL positive cases (revised) and 2x as many negatives.
+# The test set from the previous chunk is kept as is (NIFs not sampled,
+# natural class distribution), so test metrics reflect real-world prevalence.
+set.seed(1235)
+
+n_positivos <- sum(train_data$update_all == TRUE)
+
+# Take ALL the positives
+positivos <- train_data |> filter(update_all == TRUE)
+
+# Take 2x negatives (2:1 ratio, less aggressive than 50/50)
+negativos <- train_data |> 
+  filter(update_all == FALSE) |>
+  slice_sample(n = n_positivos * 2)
+
+# Combine and shuffle rows
+train_data <- bind_rows(positivos, negativos) |>
+  slice_sample(prop = 1)
+
+train_data |> count(update_all) |>
+  mutate(prop = n / sum(n))
+```
+
+```{r Recipe}
+# Preprocessing recipe shared by all models.
+train_data |> glimpse()
+
+rec <- recipe(update_all ~ ., data = train_data) |>
+  # Keep identifiers in the data but exclude them from the predictors
+  update_role(NIF, date_ref, ANO_MES_REFERENCIA, new_role = "id") |> 
+  # Remove variables that leak the outcome or are redundant
+  step_rm(any_of(c("last_rem", "variacao", "n_versoes", "total_updates",
+                   "DATA_CARREGAMENTO", "DIA_CARREGAMENTO", "lag_update_1",
+                   "update_lag1", "update_lag2", "update_lag3",
+                   "ANO", "MES", "diff_first_rem", "pct_change"))) |>
+  step_rm(any_of(c("update_versao", "total_rem", "total_prev", "ano_ref", "mes_ref"))) |> 
+
+  # Convert Inf/NaN (from divisions by zero) to NA
+  step_mutate(across(c(rem_por_nps, pct_rem, pct_nps, gap_rem_nps),
+                     ~ if_else(is.finite(.x), .x, NA_real_))) |>
+
+  # Flag "no history" (NA) BEFORE imputing, so missingness itself is informative
+  step_indicate_na(update_lag4, update_lag5, update_lag6, update_lag12,
+                   hist_update_rate, taxa_12m, months_since_update,
+                   lag_first_rem_1, lag_first_rem_3, lag_first_rem_12,
+                   pct_rem, pct_nps, gap_rem_nps) |>
+
+  # Categorical variables: handle unseen levels / NA, pool rare levels (<1%),
+  # then one-hot encode
+  step_novel(all_nominal_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_other(all_nominal_predictors(), threshold = 0.01) |> 
+  step_dummy(all_nominal_predictors()) |>
+
+  # Numeric variables: median imputation, Yeo-Johnson to reduce skewness,
+  # remove zero-variance columns, then standardise
+  step_impute_median(all_numeric_predictors()) |>
+  step_YeoJohnson(first_rem, NPS, rem_por_nps, pct_rem, pct_nps, gap_rem_nps,
+                  starts_with("lag_first_rem"), lag_nps_1) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+# Sanity check: prep and bake the recipe to inspect the processed data
+rec |>
+  prep() |>
+  bake(new_data = NULL) |>
+  glimpse()
+```
+
+```{r Modelos 1}
+# Model specifications (first version, 50 trees, no class weights).
+
+# XGBoost (recommended for large datasets); key hyperparameters are tuned
+xgb_spec <- boost_tree(
+  trees = 50,
+  tree_depth = tune(),
+  min_n = tune(),
+  loss_reduction = tune(),
+  sample_size = tune(),
+  mtry = tune(),
+  learn_rate = tune()
+) |>
+  set_engine("xgboost", nthread = 8, eval_metric = c("logloss", "auc", "error")) |>
+  set_mode("classification")
+
+# Random forest (ranger); returns class probabilities
+rf_spec <- rand_forest(
+  trees = 50,
+  mtry = tune(),
+  min_n = tune()
+) |>
+  set_engine(
+    "ranger",
+    importance = "impurity",   # enables variable importance
+    probability = TRUE,        # probability forest
+    sample.fraction = 0.8,
+    replace = FALSE
+  ) |>
+  set_mode("classification") 
+
+# Regularised logistic regression (baseline / interpretable model)
+glmnet_spec <- logistic_reg(
+  penalty = tune(),   # regularisation strength (lambda)
+  mixture = tune()    # 0 = ridge, 1 = lasso, in between = elastic net
+) |>
+  set_engine("glmnet")
+```
+
+```{r Modelos com pesos}
+# Second version of the specs (overwrites the ones above): more XGBoost trees,
+# PR-AUC as evaluation metric, bootstrap-style sampling in the forest.
+# The class-weight options are commented out (currently unused).
+
+# XGBoost
+xgb_spec <- boost_tree(
+  trees = 100,
+  tree_depth = tune(),
+  min_n = tune(),
+  loss_reduction = tune(),
+  sample_size = tune(),
+  mtry = tune(),
+  learn_rate = tune()
+) |>
+  set_engine("xgboost", nthread = 8,   
+             # scale_pos_weight = 4,  # up-weights the positive class
+             eval_metric = "aucpr") |>  # Precision-Recall AUC
+  set_mode("classification")
+
+# Random forest
+rf_spec <- rand_forest(
+  trees = 50,
+  mtry = tune(),
+  min_n = tune()
+) |>
+  set_engine(
+    "ranger",
+    importance = "impurity",
+    probability = TRUE,
+    sample.fraction = 0.632,
+    replace = TRUE
+    # class.weights = c("FALSE" = 1, "TRUE" = 4)
+  ) |>
+  set_mode("classification") 
+```
+
+```{r Training}
+# Combine the preprocessing recipe with the three models in a workflow set
+wfs <- workflow_set(
+  preproc = list(rec = rec),
+  models = list(
+    rf     = rf_spec,
+    xgb    = xgb_spec,
+    glmnet = glmnet_spec
+  )
+)
+
+# 3-fold cross-validation, stratified by the target
+folds <- vfold_cv(train_data, v = 3, strata = update_all)
+
+# Metrics evaluated during tuning: probability-based and class-based (at 0.5)
+balanced_metrics <- metric_set(
+  roc_auc, pr_auc, mn_log_loss,          # probabilities
+  bal_accuracy, sens, spec, f_meas, mcc  # class (at 0.5)
+)
+
+# Parallel processing with 10 workers
+registerDoFuture()
+plan(multisession, workers = 10)
+
+cat("Workers disponíveis:", future::nbrOfWorkers(), "\n")
+
+# Space-filling search of 30 hyperparameter candidates per model,
+# keeping out-of-fold predictions for later inspection
+tune_results <- workflow_map(
+  wfs,
+  fn = "tune_grid",
+  resamples = folds,
+  grid = 30,
+  metrics = balanced_metrics,
+  control = control_grid(
+    save_pred = TRUE,
+    verbose = TRUE
+  )
+)
+
+plan(sequential)   # release the parallel workers
+tune_results$result[[2]]   # tuning result of the 2nd workflow (xgb)
+```
+
+```{r Metrics}
+# Cross-validated metrics for every model/candidate
+tune_results |> 
+  collect_metrics()
+
+# Compare models and hyperparameter effects on ROC-AUC
+autoplot(tune_results, metric = "roc_auc")
+```
+
+```{r Best Performance}
+# Pick the best hyperparameters of each model according to ROC-AUC
+best_rf <- tune_results |> 
+  extract_workflow_set_result("rec_rf") |> 
+  select_best(metric = "roc_auc")
+
+best_xgb <- tune_results |> 
+  extract_workflow_set_result("rec_xgb") |> 
+  select_best(metric = "roc_auc")
+
+best_glm <- tune_results |> 
+  extract_workflow_set_result("rec_glmnet") |> 
+  select_best(metric = "roc_auc")
+
+cat("🏆 Best hiperparms:\n")
+print(best_rf)
+
+# Finalise the XGBoost workflow with its best hyperparameters
+final_wf <- tune_results |>
+  extract_workflow("rec_xgb") |>  
+  finalize_workflow(best_xgb)
+
+# Fit on the whole training set
+final_fit <- fit(final_wf, data = train_data)
+
+# Variable importance (top 20)
+final_fit |>
+  extract_fit_parsnip() |>
+  vip(num_features = 20, geom = "point") +
+  theme_minimal()
+```
+
+```{r Test data evaluation}
+# Predict on the test set: class probabilities + predicted class (0.5 cut-off),
+# bound to the original test columns (including the true target).
+test_predictions <- predict(final_fit, new_data = test_data, type = "prob") |>
+  bind_cols(predict(final_fit, new_data = test_data, type = "class")) |>
+  bind_cols(test_data)
+
+names(test_predictions)
+
+# The event is TRUE (first factor level), so the probability column is .pred_TRUE
+
+# ROC-AUC (not affected by class imbalance)
+roc_auc_val <- test_predictions |>
+  roc_auc(truth = update_all, .pred_TRUE) |>
+  pull(.estimate)
+
+cat("🎯 ROC-AUC:", round(roc_auc_val, 4), "\n")
+
+# PR-AUC (Precision-Recall; better for imbalanced data)
+pr_auc_val <- test_predictions |>
+  pr_auc(truth = update_all, .pred_TRUE) |>
+  pull(.estimate)
+
+cat("🎯 PR-AUC:", round(pr_auc_val, 4), "\n")
+
+# All relevant metrics
+test_metrics <- metric_set(
+  roc_auc,           # area under the ROC curve
+  pr_auc,            # area under the Precision-Recall curve
+  accuracy,          # accuracy (can be misleading with imbalance!)
+  bal_accuracy,      # balanced accuracy (mean of sens + spec)
+  sensitivity,       # recall of the positive class
+  specificity,       # recall of the negative class
+  precision,         # precision
+  f_meas,            # F1-score
+  mcc,               # Matthews correlation coefficient
+  kap                # Cohen's kappa
+)
+
+resultados <- test_predictions |>
+  test_metrics(truth = update_all, estimate = .pred_class, .pred_TRUE)
+
+print(resultados)
+
+# Detailed confusion matrix
+conf_mat_obj <- test_predictions |>
+  conf_mat(truth = update_all, estimate = .pred_class)
+
+print(conf_mat_obj)
+summary(conf_mat_obj)
+
+# Heatmap of the confusion matrix
+conf_mat_obj |>
+  autoplot(type = "heatmap") +
+  theme_minimal() +
+  labs(title = "Confusion Matrix - Test Data")
+
+# Distribution of predicted probabilities by true class
+test_predictions |>
+  ggplot(aes(x = .pred_TRUE, fill = update_all)) +
+  geom_histogram(alpha = 0.6, bins = 50, position = "identity") +
+  labs(title = "Predicted prob distribution")
+
+# Sensitivity / specificity across a grid of probability thresholds
+threshold_data <- test_predictions |>
+  threshold_perf(truth = update_all, .pred_TRUE, 
+                 thresholds = seq(0.01, 0.99, by = 0.01))
+
+threshold_data |>
+  filter(.metric %in% c("sens", "spec")) |>
+  ggplot(aes(x = .threshold, y = .estimate, color = .metric)) +
+  geom_line(linewidth = 1.2) +
+  labs(title = "Sensitivity vs Specificity by Threshold")
+
+# Threshold that maximises Youden's J = sens + spec - 1
+optimal_threshold <- threshold_data |>
+  filter(.metric == "j_index") |>
+  arrange(desc(.estimate)) |>
+  slice(1) |>
+  pull(.threshold)
+
+# Reclassify with the optimal threshold
+pred_final <- test_predictions |>
+  mutate(.pred_class = factor(if_else(.pred_TRUE >= optimal_threshold, "TRUE", "FALSE"),
+                              levels = c("TRUE", "FALSE")))
+
+conf_mat(pred_final, truth = update_all, estimate = .pred_class)
+```
+
+```{r Threshold analysis}
+# Metrics at a few candidate (low) thresholds; since the positive class is
+# a minority, thresholds below 0.5 usually give better recall
+test_predictions |>
+  threshold_perf(update_all, .pred_TRUE,
+                 thresholds = c(0.10, 0.15, 0.20, 0.25, 0.30),
+                 event_level = "first",
+                 metrics = metric_set(sens, spec, precision, f_meas, mcc))
+
+# F1, MCC and Youden's J over a finer grid to choose a threshold
+test_predictions |>
+  threshold_perf(update_all, .pred_TRUE,
+                 thresholds = seq(0.05, 0.6, by = 0.025),
+                 event_level = "first",
+                 metrics = metric_set(sens, spec, j_index, f_meas, mcc)) |>
+  filter(.metric %in% c("f_meas", "mcc", "j_index")) |>
+  ggplot(aes(.threshold, .estimate, colour = .metric)) +
+  geom_line()
+
+# Apply the chosen operating threshold (0.15) to get the final class predictions
+pred_final <- test_predictions |>
+  mutate(.pred_class = factor(if_else(.pred_TRUE >= 0.15, "TRUE", "FALSE"),
+                              levels = c("TRUE", "FALSE")))
+```
+
+```{r Test on 2025 data}
+# Evaluate the model on 2025 data only
+dados_2025 <- dados_ml |> filter(ano_ref == 2025)
+
+pred_2025 <- predict(final_fit, new_data = dados_2025, type = "prob") |>
+  bind_cols(predict(final_fit, new_data = dados_2025, type = "class")) |>
+  bind_cols(dados_2025)
+
+pred_2025 |>
+  test_metrics(truth = update_all, estimate = .pred_class, .pred_TRUE)
+```
