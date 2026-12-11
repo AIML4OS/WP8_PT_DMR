@@ -34,8 +34,7 @@ library(doFuture)
 # Keep only the sectors in scope: divisions 05-82, excluding
 # financial/insurance (64, 65, 66) and 75 (veterinary).
 # Then compute the version-to-version changes within each NIF-month.
-dados_ml2 <- open_dataset("../Data/data_synth.parquet") |>
-#dados_ml2 <- open_dataset("../Data/data_synth.parquet") |>
+dados_ml2 <- open_dataset("../data/data_synth.parquet") |>
   collect() |>
   
   # 2-digit CAE division and sector filter
