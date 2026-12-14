@@ -41,3 +41,18 @@ The obvious solution is imputing. However, this may create an additional problem
 | date_ref                                          | Reference date corresponding to the first day of the reference month.                             |
 
 Dummy data was generated to allow the code to run. However, since this is only a sample dataset for illustrative purposes, the training and testing steps will not produce consistent metrics across runs, and the EDA results will also vary. The data and results should therefore be considered illustrative only.
+
+## The Process
+
+### Feature engineering
+
+- Inclusion of administrative data about the companies (NACE, turnover, …)
+- Auxiliary variables with longitudinal information: lags from the previous month, quarter or year
+- Descriptive statistics like median for imputation, and dummies
+- Regularized Generalized Linear Models (package glmnet)) for feature selection
+
+### Machine Learning
+
+- GLMNET family tuning was performed with grid on penalty and mixture
+- Hyperparameter tuning was performed for both Random Forest and XGBoost models using space-filling grids
+- AUC, accuracy, precision, mcc (Matthews Correlation Coefficient) and kap (Cohen's Kappa)
