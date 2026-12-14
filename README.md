@@ -44,6 +44,15 @@ Dummy data was generated to allow the code to run. However, since this is only a
 
 ## The Process
 
+### Repository Structure
+
+`/data` a data folder where you can find the dummy data parquet file.
+
+`eda_feature_selection.R` the script code file for exploratory data analysis and feature evaluation.
+
+`wp8_dmr.qmd` the main code quarto file.
+
+
 ### Feature Engineering
 
 The feature engineering process incorporates administrative company data, including NACE classifications and turnover, alongside auxiliary variables containing longitudinal information, such as lagged values from previous months, quarters, or years. Descriptive statistics, including the median, are used for missing-value imputation, while dummy variables are created to represent categorical information. Additionally, regularized Generalized Linear Models (GLMs), implemented through the `glmnet` package, are employed for feature selection.
