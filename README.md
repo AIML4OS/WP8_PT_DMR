@@ -42,16 +42,16 @@ The obvious solution is imputing. However, this may create an additional problem
 
 Dummy data was generated to allow the code to run. However, since this is only a sample dataset for illustrative purposes, the training and testing steps will not produce consistent metrics across runs, and the EDA results will also vary. The data and results should therefore be considered illustrative only.
 
-## The Process
-
-### Repository Structure
+## Repository Structure
 
 `/data` a data folder where you can find the dummy data parquet file.
 
 `eda_feature_selection.R` the script code file for exploratory data analysis and feature evaluation.
 
-`wp8_dmr.qmd` the main code quarto file.
+`wp8_dmr.qmd` the main code quarto file.<br>
+The workflow includes data preprocessing, feature engineering, hyperparameter tuning, cross-validation, and model evaluation using multiple classification metrics. Feature importance and probability threshold analyses are also performed to assess predictive performance and support the early identification of declarations with a higher likelihood of subsequent revisions.
 
+## The Process
 
 ### Feature Engineering
 
