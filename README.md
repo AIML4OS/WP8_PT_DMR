@@ -44,15 +44,10 @@ Dummy data was generated to allow the code to run. However, since this is only a
 
 ## The Process
 
-### Feature engineering
+### Feature Engineering
 
-- Inclusion of administrative data about the companies (NACE, turnover, …)
-- Auxiliary variables with longitudinal information: lags from the previous month, quarter or year
-- Descriptive statistics like median for imputation, and dummies
-- Regularized Generalized Linear Models (package glmnet)) for feature selection
+The feature engineering process incorporates administrative company data, including NACE classifications and turnover, alongside auxiliary variables containing longitudinal information, such as lagged values from previous months, quarters, or years. Descriptive statistics, including the median, are used for missing-value imputation, while dummy variables are created to represent categorical information. Additionally, regularized Generalized Linear Models (GLMs), implemented through the `glmnet` package, are employed for feature selection.
 
 ### Machine Learning
 
-- GLMNET family tuning was performed with grid on penalty and mixture
-- Hyperparameter tuning was performed for both Random Forest and XGBoost models using space-filling grids
-- AUC, accuracy, precision, mcc (Matthews Correlation Coefficient) and kap (Cohen's Kappa)
+The machine learning process involves hyperparameter optimization across different algorithms. For GLMNET models, the model family is tuned using a grid of penalty and mixture parameters. Random Forest and XGBoost models undergo hyperparameter tuning using space-filling grids. Model performance is evaluated using several metrics, including the Area Under the Curve (AUC), accuracy, precision, Matthews Correlation Coefficient (MCC), and Cohen's Kappa.
