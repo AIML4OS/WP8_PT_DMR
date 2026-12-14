@@ -8,7 +8,7 @@ The obvious solution is imputing. However, this may create an additional problem
 
 ## Data Input
 
-**Path:** /data
+**Path:** /data/`data_synth.parquet`
 
 | **Variable**                                      | **Description**                                                                                   |
 |---------------------------------------------------|---------------------------------------------------------------------------------------------------|
